@@ -1,5 +1,8 @@
-
 # Distributed Downloader
+
+> **About this copy.** This is my copy of the Cornell Data Science spring-2026 project-team repo, [CornellDataScience/distributed-downloader](https://github.com/CornellDataScience/distributed-downloader), with the team's full commit history preserved. I was one of the six engineers on the team (Feb–May 2026) and presented it at the CDS spring showcase; my local work during the project didn't get pushed under my account, so I'm keeping this mirror on my profile. Leads were Harshaan Chugh (PM) and Naijei Jiang (tech lead).
+>
+> **What it is in one line:** BitTorrent-style P2P downloader in Java — a gRPC tracker keeps a heartbeat-based registry of live peers, peers serve 1 MiB chunks of a shared file, and a thread-pooled client pulls chunks from every peer in parallel and reassembles the file. Parallel fetch took a high-latency WAN link from ~7 → ~71 Mbps (32 threads) in our tests.
 
 A LAN-first peer-to-peer file downloader written in Java with Spring Boot, gRPC, and Protocol Buffers.
 
