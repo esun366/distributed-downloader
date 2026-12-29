@@ -6,6 +6,7 @@ import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -252,8 +253,7 @@ public class ClientService {
 
     /**
      * Assigns chunks to peers (least-assigned-so-far), then opens up to STREAMS_PER_PEER
-     * concurrent GetChunks streams per peer. Each stream writes directly to the output
-     * FileChannel at the correct offset, so no in-memory assembly pass is needed.
+     * concurrent GetChunks streams per peer. Publish the staged file only after every stream succeeds.
      */
     private long downloadChunks(
             String fileId,
@@ -261,9 +261,7 @@ public class ClientService {
             Map<Integer, List<PeerEndpoint>> chunkToPeer
     ) throws IOException {
         int numChunks = manifest.getNumChunks();
-        long chunkSize = manifest.getChunkSize();
-        List<Integer> missingChunks = Collections.synchronizedList(new ArrayList<>());
-        List<String> failedChunks = Collections.synchronizedList(new ArrayList<>());
+        List<Integer> missingChunks = new ArrayList<>();
 
         Map<PeerEndpoint, List<Integer>> peerToChunks = assignChunksToPeers(numChunks, chunkToPeer, missingChunks);
 
@@ -274,16 +272,36 @@ public class ClientService {
         Path outputPath = Path.of("client", manifest.getFilename());
         Files.createDirectories(outputPath.getParent());
 
-        try (FileChannel fileChannel = FileChannel.open(outputPath,
-                StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+        Path partialPath = Files.createTempFile(outputPath.getParent(), ".download-", ".part");
+        try {
+            long networkDownloadNanos = streamChunks(
+                    fileId, manifest, peerToChunks, chunkToPeer, partialPath);
+            Files.move(partialPath, outputPath,
+                    StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            info("File written to " + outputPath);
+            return networkDownloadNanos;
+        } finally {
+            Files.deleteIfExists(partialPath);
+        }
+    }
 
-            // Pre-allocate so concurrent positional writes land in a correctly-sized file
+    private long streamChunks(
+            String fileId,
+            FileManifestEntry manifest,
+            Map<PeerEndpoint, List<Integer>> peerToChunks,
+            Map<Integer, List<PeerEndpoint>> chunkToPeer,
+            Path partialPath
+    ) throws IOException {
+        List<String> failedChunks = Collections.synchronizedList(new ArrayList<>());
+        long chunkSize = manifest.getChunkSize();
+        try (FileChannel fileChannel = FileChannel.open(partialPath, StandardOpenOption.WRITE)) {
+            // Pre-allocate so concurrent positional writes land in a correctly-sized file.
             if (manifest.getFilesize() > 0) {
                 fileChannel.write(ByteBuffer.wrap(new byte[1]), manifest.getFilesize() - 1);
             }
 
             int totalStreams = peerToChunks.values().stream()
-                    .mapToInt(c -> Math.min(STREAMS_PER_PEER, c.size()))
+                    .mapToInt(chunks -> Math.min(STREAMS_PER_PEER, chunks.size()))
                     .sum();
             info("Streaming from " + peerToChunks.size() + " peer(s), " + totalStreams + " streams total");
             ExecutorService executor = Executors.newFixedThreadPool(totalStreams);
@@ -294,16 +312,18 @@ public class ClientService {
 
                 for (Map.Entry<PeerEndpoint, List<Integer>> entry : peerToChunks.entrySet()) {
                     PeerEndpoint peer = entry.getKey();
-                    List<Integer> chunks = new ArrayList<>(entry.getValue());
-                    int n = Math.min(STREAMS_PER_PEER, chunks.size());
-                    int batchSize = (chunks.size() + n - 1) / n;
-                    for (int i = 0; i < n; i++) {
-                        int from = i * batchSize;
-                        int to = Math.min(from + batchSize, chunks.size());
-                        List<Integer> batch = new ArrayList<>(chunks.subList(from, to));
+                    List<Integer> chunks = entry.getValue();
+                    int streamCount = Math.min(STREAMS_PER_PEER, chunks.size());
+                    int chunksPerStream = chunks.size() / streamCount;
+                    int extraChunks = chunks.size() % streamCount;
+                    int from = 0;
+                    for (int i = 0; i < streamCount; i++) {
+                        int to = from + chunksPerStream + (i < extraChunks ? 1 : 0);
+                        List<Integer> batch = chunks.subList(from, to);
                         futures.add(executor.submit(() ->
                                 downloadChunksFromPeer(fileId, peer, batch, chunkToPeer,
                                         fileChannel, chunkSize, failedChunks)));
+                        from = to;
                     }
                 }
 
@@ -322,11 +342,9 @@ public class ClientService {
                 if (!failedChunks.isEmpty()) {
                     throw new IllegalStateException("Some chunks failed: " + failedChunks);
                 }
-
-                info("File written to " + outputPath);
                 return networkDownloadNanos;
             } finally {
-                executor.shutdown();
+                executor.shutdownNow();
             }
         }
     }
